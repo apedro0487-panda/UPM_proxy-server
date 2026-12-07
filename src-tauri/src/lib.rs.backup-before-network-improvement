@@ -1,0 +1,388 @@
+use serde::{Deserialize, Serialize};
+use std::{
+    fs::{self, File, OpenOptions},
+    io::Write,
+    path::PathBuf,
+    process::{Child, Command, Stdio},
+    sync::Mutex,
+};
+use tauri::{Manager, State};
+
+struct EngineState(Mutex<Option<Child>>);
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProxyProfile {
+    name: String,
+    protocol: String,
+    server: String,
+    port: u16,
+    username: Option<String>,
+    password: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct EngineStatus {
+    running: bool,
+    message: String,
+}
+
+fn prepare_engine_logs() -> Result<(File, File, PathBuf), String> {
+    let local_app_data =
+        std::env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA 환경 변수를 찾을 수 없습니다.")?;
+
+    let log_dir = PathBuf::from(local_app_data)
+        .join("Universal Proxy Manager")
+        .join("logs");
+
+    fs::create_dir_all(&log_dir).map_err(|e| format!("로그 폴더 생성 실패: {e}"))?;
+
+    let log_path = log_dir.join("sing-box.log");
+    let backup_path = log_dir.join("sing-box.log.1");
+
+    const MAX_LOG_SIZE: u64 = 2 * 1024 * 1024;
+
+    if let Ok(metadata) = fs::metadata(&log_path) {
+        if metadata.len() >= MAX_LOG_SIZE {
+            if backup_path.exists() {
+                fs::remove_file(&backup_path).map_err(|e| format!("이전 로그 삭제 실패: {e}"))?;
+            }
+
+            fs::rename(&log_path, &backup_path).map_err(|e| format!("로그 순환 실패: {e}"))?;
+        }
+    }
+
+    let stdout_log = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+        .map_err(|e| format!("로그 파일 열기 실패: {e}"))?;
+
+    let stderr_log = stdout_log
+        .try_clone()
+        .map_err(|e| format!("로그 파일 복제 실패: {e}"))?;
+
+    Ok((stdout_log, stderr_log, log_path))
+}
+
+fn engine_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    let resource = app.path().resource_dir().map_err(|e| e.to_string())?;
+    let bundled = resource.join("engine").join("sing-box.exe");
+    if bundled.exists() {
+        return Ok(bundled);
+    }
+
+    // Development fallback: <project>/src-tauri/resources/engine/sing-box.exe
+    let dev = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("resources")
+        .join("engine")
+        .join("sing-box.exe");
+    if dev.exists() {
+        return Ok(dev);
+    }
+    Err("sing-box.exe가 없습니다. README의 엔진 준비 절차를 확인하세요.".into())
+}
+
+fn build_config(p: &ProxyProfile) -> Result<serde_json::Value, String> {
+    if p.server.trim().is_empty() {
+        return Err("서버 주소를 입력하세요.".into());
+    }
+    if p.port == 0 {
+        return Err("포트는 1~65535 범위여야 합니다.".into());
+    }
+
+    let server_ip = p
+        .server
+        .trim()
+        .parse::<std::net::IpAddr>()
+        .map_err(|_| "현재 버전에서는 프록시 서버에 IP 주소를 입력해야 합니다.".to_string())?;
+
+    let server_cidr = match server_ip {
+        std::net::IpAddr::V4(_) => format!("{}/32", p.server.trim()),
+        std::net::IpAddr::V6(_) => format!("{}/128", p.server.trim()),
+    };
+
+    let protocol = p.protocol.to_lowercase();
+    if protocol != "socks" && protocol != "http" {
+        return Err("지원하지 않는 프로토콜입니다. SOCKS5 또는 HTTP를 선택하세요.".into());
+    }
+
+    let mut outbound = serde_json::json!({
+        "type": if protocol == "socks" { "socks" } else { "http" },
+        "tag": "proxy",
+        "server": p.server.trim(),
+        "server_port": p.port
+    });
+    if let Some(u) = p.username.as_ref().filter(|v| !v.is_empty()) {
+        outbound["username"] = serde_json::Value::String(u.clone());
+    }
+    if let Some(pass) = p.password.as_ref().filter(|v| !v.is_empty()) {
+        outbound["password"] = serde_json::Value::String(pass.clone());
+    }
+
+    Ok(serde_json::json!({
+                    "log": { "level": "warn", "timestamp": true },
+                    "dns": {
+                        "servers": [{ "type": "https", "tag": "remote-dns", "server": "1.1.1.1" }],
+                        "final": "remote-dns",
+                        "strategy": "prefer_ipv4"
+                    },
+                    "inbounds": [{
+                        "type": "tun",
+                        "tag": "tun-in",
+                        "address": ["172.20.0.1/30", "fdfe:dcba:9876:1::1/126"],
+            "auto_route": true,
+            "strict_route": true,
+            "route_exclude_address": [
+        server_cidr,
+        "192.168.0.0/24"
+    ]
+                    }],
+                    "outbounds": [
+                        outbound,
+                        { "type": "direct", "tag": "direct" },
+                        { "type": "block", "tag": "block" }
+                    ],
+                    "route": {
+            "default_interface": "Ethernet",
+            "final": "proxy"
+        }
+                }))
+}
+
+#[tauri::command]
+async fn test_engine(app: tauri::AppHandle) -> Result<String, String> {
+    let path = engine_path(&app)?;
+    let output = Command::new(path)
+        .arg("version")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|e| format!("엔진 실행 실패: {e}"))?;
+    if !output.status.success() {
+        return Err(String::from_utf8_lossy(&output.stderr).to_string());
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+#[tauri::command]
+async fn connect_proxy(
+    app: tauri::AppHandle,
+    state: State<'_, EngineState>,
+    profile: ProxyProfile,
+) -> Result<String, String> {
+    let mut guard = state
+        .0
+        .lock()
+        .map_err(|_| "엔진 상태 잠금 오류".to_string())?;
+
+    if guard.is_some() {
+        return Err("프록시 엔진이 이미 실행 중입니다.".into());
+    }
+
+    let config = build_config(&profile)?;
+    let serialized = serde_json::to_vec(&config).map_err(|e| e.to_string())?;
+    // 실제 실행 전에 sing-box 설정 검증
+    let binary = engine_path(&app)?;
+    let mut check = Command::new(&binary)
+        .arg("check")
+        .arg("-c")
+        .arg("stdin")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("설정 검증 프로세스 실행 실패: {e}"))?;
+
+    let check_result = match check.stdin.take() {
+        Some(mut stdin) => stdin.write_all(&serialized),
+        None => Err(std::io::Error::other(
+            "설정 검증 입력 스트림을 열 수 없습니다.",
+        )),
+    };
+
+    if let Err(error) = check_result {
+        let _ = check.kill();
+        let _ = check.wait();
+        return Err(format!("설정 검증 데이터 전달 실패: {error}"));
+    }
+
+    let check_output = check
+        .wait_with_output()
+        .map_err(|e| format!("설정 검증 결과 확인 실패: {e}"))?;
+
+    if !check_output.status.success() {
+        let error = String::from_utf8_lossy(&check_output.stderr);
+        return Err(format!("sing-box 설정 검증 실패: {error}"));
+    }
+
+    println!("sing-box 설정 검증 성공");
+    let binary = engine_path(&app)?;
+
+    let (stdout_log, stderr_log, log_path) = prepare_engine_logs()?;
+
+    println!("sing-box 로그 파일: {}", log_path.display());
+
+    let mut child = Command::new(binary)
+        .arg("run")
+        .arg("-c")
+        .arg("stdin")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::from(stdout_log))
+        .stderr(Stdio::from(stderr_log))
+        .spawn()
+        .map_err(|e| format!("sing-box 시작 실패: {e}"))?;
+
+    let write_result = match child.stdin.take() {
+        Some(mut stdin) => stdin.write_all(&serialized),
+        None => Err(std::io::Error::other(
+            "sing-box 설정 입력 스트림을 열 수 없습니다.",
+        )),
+    };
+
+    if let Err(error) = write_result {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(format!("엔진 설정 전달 실패: {error}"));
+    }
+
+    // 최대 1초 동안 프로세스의 초기 종료 여부 확인
+    for _ in 0..10 {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                return Err(format!(
+                    "sing-box가 시작 직후 종료되었습니다. 종료 상태: {status}"
+                ));
+            }
+            Ok(None) => {}
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("엔진 상태 확인 실패: {error}"));
+            }
+        }
+    }
+
+    *guard = Some(child);
+
+    Ok(format!(
+        "{} sing-box 프로세스 실행 확인 완료. 실제 프록시 연결은 별도 검증이 필요합니다.",
+        profile.name
+    ))
+}
+
+#[tauri::command]
+async fn disconnect_proxy(state: State<'_, EngineState>) -> Result<String, String> {
+    let mut guard = state
+        .0
+        .lock()
+        .map_err(|_| "엔진 상태 잠금 오류".to_string())?;
+
+    let Some(mut child) = guard.take() else {
+        return Ok("실행 중인 프록시 엔진이 없습니다.".into());
+    };
+
+    match child.try_wait() {
+        Ok(Some(_status)) => Ok("프록시 엔진이 이미 종료되었습니다.".into()),
+
+        Ok(None) => {
+            if let Err(kill_error) = child.kill() {
+                match child.try_wait() {
+                    Ok(Some(_status)) => {
+                        return Ok("프록시 엔진이 종료되었습니다.".into());
+                    }
+                    _ => {
+                        *guard = Some(child);
+                        return Err(format!("엔진 종료 실패: {kill_error}"));
+                    }
+                }
+            }
+
+            match child.wait() {
+                Ok(_status) => Ok(
+                    "프록시 엔진 종료 완료. Windows 네트워크 경로가 복구되었는지 확인하세요."
+                        .into(),
+                ),
+                Err(error) => {
+                    *guard = Some(child);
+                    Err(format!("엔진 종료 상태 확인 실패: {error}"))
+                }
+            }
+        }
+
+        Err(error) => {
+            *guard = Some(child);
+            Err(format!("엔진 상태 확인 실패: {error}"))
+        }
+    }
+}
+
+#[tauri::command]
+async fn engine_status(state: State<'_, EngineState>) -> Result<EngineStatus, String> {
+    let mut guard = state
+        .0
+        .lock()
+        .map_err(|_| "엔진 상태 잠금 오류".to_string())?;
+    let running = if let Some(child) = guard.as_mut() {
+        match child.try_wait() {
+            Ok(Some(_)) => {
+                *guard = None;
+                false
+            }
+            Ok(None) => true,
+            Err(error) => {
+                return Err(format!("sing-box 상태 확인 실패: {error}"));
+            }
+        }
+    } else {
+        false
+    };
+    Ok(EngineStatus {
+        running,
+        message: if running {
+            "sing-box 프로세스가 실행 중입니다.".into()
+        } else {
+            "실행 중인 sing-box 프로세스가 없습니다.".into()
+        },
+    })
+}
+
+pub fn run() {
+    let app = tauri::Builder::default()
+        .manage(EngineState(Mutex::new(None)))
+        .invoke_handler(tauri::generate_handler![
+            connect_proxy,
+            disconnect_proxy,
+            engine_status,
+            test_engine
+        ])
+        .build(tauri::generate_context!())
+        .expect("Universal Proxy Manager 초기화 실패");
+
+    app.run(|app_handle, event| {
+        if let tauri::RunEvent::Exit = event {
+            let state = app_handle.state::<EngineState>();
+
+            if let Ok(mut guard) = state.0.lock() {
+                if let Some(mut child) = guard.take() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+
+                    println!("앱 종료: sing-box 프로세스 정리 완료");
+                }
+            }
+
+            if let Ok(mut guard) = state.0.lock() {
+                if let Some(mut child) = guard.take() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+
+                    println!("앱 종료: sing-box 프로세스 정리 완료");
+                }
+            };
+        }
+    });
+}

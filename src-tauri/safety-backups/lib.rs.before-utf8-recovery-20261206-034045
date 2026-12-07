@@ -1,0 +1,804 @@
+﻿use serde::{Deserialize, Serialize};
+use std::{
+    fs::{self, File, OpenOptions},
+    io::Write,
+    path::PathBuf,
+    process::{Child, Command, Stdio},
+    sync::Mutex,
+};
+use tauri::{Manager, State};
+
+struct EngineState(Mutex<Option<ManagedEngine>>);
+
+struct ManagedEngine {
+    child: Child,
+    #[cfg(windows)]
+    job: WindowsJob,
+}
+
+#[cfg(windows)]
+struct WindowsJob(windows_sys::Win32::Foundation::HANDLE);
+
+// SAFETY: the HANDLE is uniquely owned by WindowsJob, is only operated on while
+// ManagedEngine is protected by EngineState's Mutex, and is closed exactly once in Drop.
+#[cfg(windows)]
+unsafe impl Send for WindowsJob {}
+
+#[cfg(windows)]
+impl Drop for WindowsJob {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                windows_sys::Win32::Foundation::CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn create_kill_on_close_job() -> Result<WindowsJob, String> {
+    use windows_sys::Win32::System::JobObjects::{
+        CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+    let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+    if handle.is_null() {
+        return Err("Windows Job Object ìƒì„±ì— ì‹¤íŒ¨í–ˆìŠµë‹ˆë‹¤.".into());
+    }
+    let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    let ok = unsafe {
+        SetInformationJobObject(
+            handle,
+            JobObjectExtendedLimitInformation,
+            &limits as *const _ as *const std::ffi::c_void,
+            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        )
+    };
+    if ok == 0 {
+        unsafe {
+            windows_sys::Win32::Foundation::CloseHandle(handle);
+        }
+        return Err("Windows Job Object ì¢…ë£Œ ì •ì±… ì„¤ì •ì— ì‹¤íŒ¨í–ˆìŠµë‹ˆë‹¤.".into());
+    }
+    Ok(WindowsJob(handle))
+}
+
+#[cfg(windows)]
+fn assign_child_to_job(job: &WindowsJob, child: &Child) -> Result<(), String> {
+    use std::os::windows::io::AsRawHandle;
+    let process = child.as_raw_handle() as windows_sys::Win32::Foundation::HANDLE;
+    let ok =
+        unsafe { windows_sys::Win32::System::JobObjects::AssignProcessToJobObject(job.0, process) };
+    if ok == 0 {
+        Err("sing-boxë¥¼ Windows Job Objectì— ë“±ë¡í•˜ì§€ ëª»í–ˆìŠµë‹ˆë‹¤.".into())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(not(windows))]
+fn assign_child_to_job(_job: &(), _child: &Child) -> Result<(), String> {
+    Ok(())
+}
+
+/// TUNì—ì„œ UPMì´ ì‚¬ìš©í•˜ëŠ” ì£¼ì†Œì™€ ê²Œì´íŠ¸ì›¨ì´ ê²½ë¡œë§Œ ì •ë¦¬í•©ë‹ˆë‹¤.
+/// ë‹¤ë¥¸ ì–´ëŒ‘í„°, ê¸°ë³¸ DNS ì„¤ì •, Radmin VPN ì„¤ì •ì€ ë³€ê²½í•˜ì§€ ì•ŠìŠµë‹ˆë‹¤.
+fn cleanup_managed_tun(app: &tauri::AppHandle) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        // Do not remove network state until ownership can be verified.
+        // sing-box may automatically select an interface name, and
+        // interface/address matching alone is not sufficient proof.
+        let _ = app;
+
+        return Err(
+            "TUN 정리를 보류했습니다. 인터페이스 및 라우트 소유권을 안전하게 확인하는 기능이 아직 구현되지 않았습니다. 네트워크 설정은 변경하지 않았습니다.".into()
+        );
+    }
+
+    #[cfg(not(windows))]
+    let _ = app;
+
+    Ok(())
+}
+"#;
+        let output = Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+                script,
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .output()
+            .map_err(|e| format!("TUN ë„¤íŠ¸ì›Œí¬ ì •ë¦¬ ëª…ë ¹ ì‹¤í–‰ ì‹¤íŒ¨: {e}"))?;
+        if !output.status.success() {
+            return Err(format!(
+                "TUN ë„¤íŠ¸ì›Œí¬ ì •ë¦¬ ì‹¤íŒ¨: {}",
+                String::from_utf8_lossy(&output.stderr)
+            ));
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = app;
+
+    Ok(())
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProxyProfile {
+    name: String,
+    protocol: String,
+    server: String,
+    port: u16,
+    username: Option<String>,
+    password: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct EngineStatus {
+    running: bool,
+    message: String,
+}
+
+fn hide_console_window(command: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+}
+
+fn prepare_engine_logs() -> Result<(File, File, PathBuf), String> {
+    let local_app_data =
+        std::env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA í™˜ê²½ ë³€ìˆ˜ë¥¼ ì°¾ì„ ìˆ˜ ì—†ìŠµë‹ˆë‹¤.")?;
+
+    let log_dir = PathBuf::from(local_app_data)
+        .join("Universal Proxy Manager")
+        .join("logs");
+
+    fs::create_dir_all(&log_dir).map_err(|e| format!("ë¡œê·¸ í´ë” ìƒì„± ì‹¤íŒ¨: {e}"))?;
+
+    let log_path = log_dir.join("sing-box.log");
+    let backup_path = log_dir.join("sing-box.log.1");
+
+    const MAX_LOG_SIZE: u64 = 2 * 1024 * 1024;
+
+    if let Ok(metadata) = fs::metadata(&log_path) {
+        if metadata.len() >= MAX_LOG_SIZE {
+            if backup_path.exists() {
+                fs::remove_file(&backup_path).map_err(|e| format!("ì´ì „ ë¡œê·¸ ì‚­ì œ ì‹¤íŒ¨: {e}"))?;
+            }
+
+            fs::rename(&log_path, &backup_path).map_err(|e| format!("ë¡œê·¸ ìˆœí™˜ ì‹¤íŒ¨: {e}"))?;
+        }
+    }
+
+    let stdout_log = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+        .map_err(|e| format!("ë¡œê·¸ íŒŒì¼ ì—´ê¸° ì‹¤íŒ¨: {e}"))?;
+
+    let stderr_log = stdout_log
+        .try_clone()
+        .map_err(|e| format!("ë¡œê·¸ íŒŒì¼ ë³µì œ ì‹¤íŒ¨: {e}"))?;
+
+    Ok((stdout_log, stderr_log, log_path))
+}
+
+fn engine_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    let resource = app.path().resource_dir().map_err(|e| e.to_string())?;
+    let bundled = resource.join("engine").join("sing-box.exe");
+    if bundled.exists() {
+        return Ok(bundled);
+    }
+
+    // Development fallback: <project>/src-tauri/resources/engine/sing-box.exe
+    let dev = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("resources")
+        .join("engine")
+        .join("sing-box.exe");
+    if dev.exists() {
+        return Ok(dev);
+    }
+    Err("sing-box.exeê°€ ì—†ìŠµë‹ˆë‹¤. READMEì˜ ì—”ì§„ ì¤€ë¹„ ì ˆì°¨ë¥¼ í™•ì¸í•˜ì„¸ìš”.".into())
+}
+
+/// Counts only this application's sing-box binary running with the UPM stdin command.
+fn engine_process_count(binary: &std::path::Path) -> Result<usize, String> {
+    #[cfg(windows)]
+    {
+        let target = binary.to_string_lossy().replace("'", "''");
+        let script = format!(
+            r#"$ErrorActionPreference='Stop'
+$target = '{target}'
+$engineProcesses = @(Get-CimInstance Win32_Process | Where-Object {{
+    $_.ExecutablePath -and $_.ExecutablePath -ieq $target -and
+    $_.CommandLine -match 'sing-box\.exe.*run\s+-c\s+stdin'
+}})
+Write-Output $engineProcesses.Count
+"#
+        );
+        let mut command = Command::new("powershell.exe");
+        hide_console_window(&mut command);
+        let output = command
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+                &script,
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .map_err(|e| format!("ê¸°ì¡´ sing-box í”„ë¡œì„¸ìŠ¤ í™•ì¸ ì‹¤íŒ¨: {e}"))?;
+        if !output.status.success() {
+            return Err(format!(
+                "ê¸°ì¡´ sing-box í”„ë¡œì„¸ìŠ¤ í™•ì¸ ì‹¤íŒ¨: {}",
+                String::from_utf8_lossy(&output.stderr)
+            ));
+        }
+        String::from_utf8_lossy(&output.stdout)
+            .trim()
+            .parse::<usize>()
+            .map_err(|e| format!("sing-box í”„ë¡œì„¸ìŠ¤ í™•ì¸ ê²°ê³¼ í•´ì„ ì‹¤íŒ¨: {e}"))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = binary;
+        Ok(0)
+    }
+}
+
+fn build_config(p: &ProxyProfile) -> Result<serde_json::Value, String> {
+    if p.server.trim().is_empty() {
+        return Err("ì„œë²„ ì£¼ì†Œë¥¼ ìž…ë ¥í•˜ì„¸ìš”.".into());
+    }
+    if p.port == 0 {
+        return Err("í¬íŠ¸ëŠ” 1~65535 ë²”ìœ„ì—¬ì•¼ í•©ë‹ˆë‹¤.".into());
+    }
+
+    // IP literalì¸ ê²½ìš°ì—ë§Œ í”„ë¡ì‹œ ì„œë²„ ì£¼ì†Œë¥¼ TUN ê²½ë¡œ ì œì™¸ ëŒ€ìƒìœ¼ë¡œ ë“±ë¡í•©ë‹ˆë‹¤.
+    // ë„ë©”ì¸ ì´ë¦„ì€ sing-boxì˜ outbound DNS í•´ì„ì„ ì‚¬ìš©í•˜ë©°, IP CIDRë¡œ ë³€í™˜í•˜ì§€ ì•ŠìŠµë‹ˆë‹¤.
+    let server_cidr = p
+        .server
+        .trim()
+        .parse::<std::net::IpAddr>()
+        .ok()
+        .map(|ip| match ip {
+            std::net::IpAddr::V4(_) => format!("{}/32", ip),
+            std::net::IpAddr::V6(_) => format!("{}/128", ip),
+        });
+
+    let protocol = p.protocol.to_lowercase();
+    if protocol != "socks" && protocol != "http" {
+        return Err("ì§€ì›í•˜ì§€ ì•ŠëŠ” í”„ë¡œí† ì½œìž…ë‹ˆë‹¤. SOCKS5 ë˜ëŠ” HTTPë¥¼ ì„ íƒí•˜ì„¸ìš”.".into());
+    }
+
+    let mut outbound = serde_json::json!({
+        "type": if protocol == "socks" { "socks" } else { "http" },
+        "tag": "proxy",
+        "server": p.server.trim(),
+        "server_port": p.port
+    });
+    if protocol == "socks" {
+        outbound["version"] = serde_json::Value::String("5".into());
+        // sing-box SOCKS5 outboundëŠ” ê¸°ë³¸ì ìœ¼ë¡œ TCPì™€ UDPë¥¼ ëª¨ë‘ í™œì„±í™”í•©ë‹ˆë‹¤.
+    }
+    if let Some(u) = p.username.as_ref().filter(|v| !v.is_empty()) {
+        outbound["username"] = serde_json::Value::String(u.clone());
+    }
+    if let Some(pass) = p.password.as_ref().filter(|v| !v.is_empty()) {
+        outbound["password"] = serde_json::Value::String(pass.clone());
+    }
+
+    let mut config = serde_json::json!({
+                "log": { "level": "warn", "timestamp": true },
+                "dns": {
+                    "servers": [{ "type": "https", "tag": "remote-dns", "server": "1.1.1.1", "detour": "proxy" }],
+                    "final": "remote-dns",
+                    "strategy": "prefer_ipv4"
+                },
+                "inbounds": [{
+                    "type": "tun",
+                    "tag": "tun-in",
+                    "address": ["172.20.0.1/30", "fdfe:dcba:9876:1::1/126"],
+        "auto_route": true,
+        "strict_route": true,
+        "route_exclude_address": [
+            "192.168.0.0/24"
+        ]
+                }],
+                "outbounds": [
+                    outbound,
+                    { "type": "direct", "tag": "direct" },
+                    { "type": "block", "tag": "block" }
+                ],
+                "route": {
+       "rules": if protocol == "http" {
+            // HTTP CONNECT outboundëŠ” UDP relayë¥¼ ì œê³µí•˜ì§€ ì•Šìœ¼ë¯€ë¡œ UDPë¥¼ ëª…ì‹œì ìœ¼ë¡œ ê±°ë¶€í•©ë‹ˆë‹¤.
+            // SOCKS5ì—ì„œëŠ” ì´ ê·œì¹™ì„ ì ìš©í•˜ì§€ ì•Šì•„ UDP/QUICë¥¼ í”„ë¡ì‹œë¡œ ì „ë‹¬í•©ë‹ˆë‹¤.
+            vec![serde_json::json!({
+                "network": "udp",
+                "action": "reject",
+                "method": "drop"
+            })]
+        } else {
+            vec![]
+        },
+        "auto_detect_interface": true,
+        "final": "proxy"
+    }
+            });
+    if let Some(cidr) = server_cidr {
+        config["inbounds"][0]["route_exclude_address"]
+            .as_array_mut()
+            .expect("route_exclude_address must be an array")
+            .push(serde_json::Value::String(cidr));
+    }
+    Ok(config)
+}
+
+#[tauri::command]
+async fn test_engine(app: tauri::AppHandle) -> Result<String, String> {
+    let path = engine_path(&app)?;
+
+    let mut command = Command::new(path);
+    hide_console_window(&mut command);
+
+    let output = command
+        .arg("version")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|e| format!("ì—”ì§„ ì‹¤í–‰ ì‹¤íŒ¨: {e}"))?;
+
+    if !output.status.success() {
+        return Err(String::from_utf8_lossy(&output.stderr).to_string());
+    }
+
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+#[tauri::command]
+async fn validate_proxy_config(
+    app: tauri::AppHandle,
+    profile: ProxyProfile,
+) -> Result<String, String> {
+    let config = build_config(&profile)?;
+    let serialized = serde_json::to_vec(&config).map_err(|e| e.to_string())?;
+
+    let binary = engine_path(&app)?;
+
+    let mut command = Command::new(binary);
+    hide_console_window(&mut command);
+
+    let mut check = command
+        .arg("check")
+        .arg("-c")
+        .arg("stdin")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("ì„¤ì • ê²€ì¦ ì‹¤í–‰ ì‹¤íŒ¨: {e}"))?;
+
+    let write_result = match check.stdin.take() {
+        Some(mut stdin) => stdin.write_all(&serialized),
+        None => Err(std::io::Error::other(
+            "ì„¤ì • ê²€ì¦ ìž…ë ¥ ìŠ¤íŠ¸ë¦¼ì„ ì—´ ìˆ˜ ì—†ìŠµë‹ˆë‹¤.",
+        )),
+    };
+
+    if let Err(error) = write_result {
+        let _ = check.kill();
+        let _ = check.wait();
+        return Err(format!("ì„¤ì • ì „ë‹¬ ì‹¤íŒ¨: {error}"));
+    }
+
+    let output = check
+        .wait_with_output()
+        .map_err(|e| format!("ê²€ì¦ ê²°ê³¼ í™•ì¸ ì‹¤íŒ¨: {e}"))?;
+
+    if !output.status.success() {
+        let error = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("sing-box ì„¤ì • ê²€ì¦ ì‹¤íŒ¨: {error}"));
+    }
+
+    Ok("sing-box ì„¤ì • ê²€ì¦ ì„±ê³µ. TUNì€ ì‹¤í–‰ë˜ì§€ ì•Šì•˜ìŠµë‹ˆë‹¤.".into())
+}
+
+#[tauri::command]
+async fn connect_proxy(
+    app: tauri::AppHandle,
+    state: State<'_, EngineState>,
+    profile: ProxyProfile,
+) -> Result<String, String> {
+    let mut guard = state
+        .0
+        .lock()
+        .map_err(|_| "ì—”ì§„ ìƒíƒœ ìž ê¸ˆ ì˜¤ë¥˜".to_string())?;
+
+    if guard.is_some() {
+        return Err("í”„ë¡ì‹œ ì—”ì§„ì´ ì´ë¯¸ ì‹¤í–‰ ì¤‘ìž…ë‹ˆë‹¤.".into());
+    }
+
+    let binary = engine_path(&app)?;
+    let existing = engine_process_count(&binary)?;
+    if existing > 0 {
+        return Err(format!(
+            "ë™ì¼í•œ UPM sing-box í”„ë¡œì„¸ìŠ¤ {existing}ê°œê°€ ì´ë¯¸ ì‹¤í–‰ ì¤‘ìž…ë‹ˆë‹¤. ê¸°ì¡´ í”„ë¡œì„¸ìŠ¤ë¥¼ ë¨¼ì € ì•ˆì „í•˜ê²Œ í™•ì¸í•˜ê³  ë³µêµ¬í•˜ì„¸ìš”."
+        ));
+    }
+
+    let config = build_config(&profile)?;
+    let serialized = serde_json::to_vec(&config).map_err(|e| e.to_string())?;
+    // ì‹¤ì œ ì‹¤í–‰ ì „ì— sing-box ì„¤ì • ê²€ì¦
+    let mut check_command = Command::new(&binary);
+    hide_console_window(&mut check_command);
+
+    let mut check = check_command
+        .arg("check")
+        .arg("-c")
+        .arg("stdin")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("ì„¤ì • ê²€ì¦ í”„ë¡œì„¸ìŠ¤ ì‹¤í–‰ ì‹¤íŒ¨: {e}"))?;
+    let check_result = match check.stdin.take() {
+        Some(mut stdin) => stdin.write_all(&serialized),
+        None => Err(std::io::Error::other(
+            "ì„¤ì • ê²€ì¦ ìž…ë ¥ ìŠ¤íŠ¸ë¦¼ì„ ì—´ ìˆ˜ ì—†ìŠµë‹ˆë‹¤.",
+        )),
+    };
+
+    if let Err(error) = check_result {
+        let _ = check.kill();
+        let _ = check.wait();
+        return Err(format!("ì„¤ì • ê²€ì¦ ë°ì´í„° ì „ë‹¬ ì‹¤íŒ¨: {error}"));
+    }
+
+    let check_output = check
+        .wait_with_output()
+        .map_err(|e| format!("ì„¤ì • ê²€ì¦ ê²°ê³¼ í™•ì¸ ì‹¤íŒ¨: {e}"))?;
+
+    if !check_output.status.success() {
+        let error = String::from_utf8_lossy(&check_output.stderr);
+        return Err(format!("sing-box ì„¤ì • ê²€ì¦ ì‹¤íŒ¨: {error}"));
+    }
+
+    println!("sing-box ì„¤ì • ê²€ì¦ ì„±ê³µ");
+
+    let (stdout_log, stderr_log, log_path) = prepare_engine_logs()?;
+
+    println!("sing-box ë¡œê·¸ íŒŒì¼: {}", log_path.display());
+
+    let mut run_command = Command::new(binary);
+    hide_console_window(&mut run_command);
+
+    #[cfg(windows)]
+    let job = create_kill_on_close_job()?;
+
+    let mut child = run_command
+        .arg("run")
+        .arg("-c")
+        .arg("stdin")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::from(stdout_log))
+        .stderr(Stdio::from(stderr_log))
+        .spawn()
+        .map_err(|e| format!("sing-box ì‹œìž‘ ì‹¤íŒ¨: {e}"))?;
+
+    #[cfg(windows)]
+    if let Err(error) = assign_child_to_job(&job, &child) {
+        let mut child = child;
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(error);
+    }
+
+    let write_result = match child.stdin.take() {
+        Some(mut stdin) => stdin.write_all(&serialized),
+        None => Err(std::io::Error::other(
+            "sing-box ì„¤ì • ìž…ë ¥ ìŠ¤íŠ¸ë¦¼ì„ ì—´ ìˆ˜ ì—†ìŠµë‹ˆë‹¤.",
+        )),
+    };
+
+    if let Err(error) = write_result {
+        let _ = child.kill();
+        let _ = child.wait();
+        let cleanup = cleanup_managed_tun(&app);
+        return Err(match cleanup {
+            Ok(()) => format!("ì—”ì§„ ì„¤ì • ì „ë‹¬ ì‹¤íŒ¨: {error}"),
+            Err(cleanup_error) => format!("ì—”ì§„ ì„¤ì • ì „ë‹¬ ì‹¤íŒ¨: {error}. TUN ì •ë¦¬ëŠ” ì•ˆì „ì„ ìœ„í•´ ë³´ë¥˜í–ˆìŠµë‹ˆë‹¤: {cleanup_error}"),
+        });
+    }
+
+    // ìµœëŒ€ 1ì´ˆ ë™ì•ˆ í”„ë¡œì„¸ìŠ¤ì˜ ì´ˆê¸° ì¢…ë£Œ ì—¬ë¶€ í™•ì¸
+    for _ in 0..10 {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let cleanup = cleanup_managed_tun(&app);
+                return Err(match cleanup {
+                    Ok(()) => format!("sing-boxê°€ ì‹œìž‘ ì§í›„ ì¢…ë£Œë˜ì—ˆìŠµë‹ˆë‹¤. ì¢…ë£Œ ìƒíƒœ: {status}. TUN ì •ë¦¬ë¥¼ ì™„ë£Œí–ˆìŠµë‹ˆë‹¤."),
+                    Err(cleanup_error) => format!("sing-boxê°€ ì‹œìž‘ ì§í›„ ì¢…ë£Œë˜ì—ˆìŠµë‹ˆë‹¤. ì¢…ë£Œ ìƒíƒœ: {status}. TUN ì •ë¦¬ëŠ” ë³´ë¥˜í–ˆìŠµë‹ˆë‹¤: {cleanup_error}"),
+                });
+            }
+            Ok(None) => {}
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let cleanup = cleanup_managed_tun(&app);
+                return Err(match cleanup {
+                    Ok(()) => format!("ì—”ì§„ ìƒíƒœ í™•ì¸ ì‹¤íŒ¨: {error}"),
+                    Err(cleanup_error) => format!(
+                        "ì—”ì§„ ìƒíƒœ í™•ì¸ ì‹¤íŒ¨: {error}. TUN ì •ë¦¬ëŠ” ë³´ë¥˜í–ˆìŠµë‹ˆë‹¤: {cleanup_error}"
+                    ),
+                });
+            }
+        }
+    }
+
+    *guard = Some(ManagedEngine {
+        child,
+        #[cfg(windows)]
+        job,
+    });
+
+    Ok(format!(
+        "{} sing-box í”„ë¡œì„¸ìŠ¤ ì‹¤í–‰ í™•ì¸ ì™„ë£Œ. ì‹¤ì œ í”„ë¡ì‹œ ì—°ê²°ì€ ë³„ë„ ê²€ì¦ì´ í•„ìš”í•©ë‹ˆë‹¤.",
+        profile.name
+    ))
+}
+
+#[tauri::command]
+async fn disconnect_proxy(
+    app: tauri::AppHandle,
+    state: State<'_, EngineState>,
+) -> Result<String, String> {
+    let mut guard = state
+        .0
+        .lock()
+        .map_err(|_| "ì—”ì§„ ìƒíƒœ ìž ê¸ˆ ì˜¤ë¥˜".to_string())?;
+    let Some(mut engine) = guard.take() else {
+        return Ok("ì•±ì´ ê´€ë¦¬í•˜ëŠ” ì‹¤í–‰ ì¤‘ í”„ë¡ì‹œ ì—”ì§„ì´ ì—†ìŠµë‹ˆë‹¤. ê¸°ì¡´ ê³ ì•„ í”„ë¡œì„¸ìŠ¤ëŠ” ë³„ë„ í™•ì¸ì´ í•„ìš”í•©ë‹ˆë‹¤.".into());
+    };
+
+    match engine.child.try_wait() {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            if let Err(kill_error) = engine.child.kill() {
+                match engine.child.try_wait() {
+                    Ok(Some(_)) => {}
+                    _ => {
+                        *guard = Some(engine);
+                        return Err(format!("ì—”ì§„ ì¢…ë£Œ ì‹¤íŒ¨: {kill_error}"));
+                    }
+                }
+            }
+            if let Err(error) = engine.child.wait() {
+                *guard = Some(engine);
+                return Err(format!("ì—”ì§„ ì¢…ë£Œ ìƒíƒœ í™•ì¸ ì‹¤íŒ¨: {error}"));
+            }
+        }
+        Err(error) => {
+            *guard = Some(engine);
+            return Err(format!("ì—”ì§„ ìƒíƒœ í™•ì¸ ì‹¤íŒ¨: {error}"));
+        }
+    }
+
+    // í”„ë¡œì„¸ìŠ¤ ì¢…ë£Œ í›„ UPMì´ í• ë‹¹í•œ TUN ì£¼ì†Œ/ê²Œì´íŠ¸ì›¨ì´ ê²½ë¡œë§Œ ì •ë¦¬í•©ë‹ˆë‹¤.
+    drop(engine);
+    cleanup_managed_tun(&app)?;
+    Ok("sing-box ì¢…ë£Œ ì™„ë£Œ. UPMì´ ì‚¬ìš©í•˜ëŠ” tun0 ì£¼ì†Œì™€ í„°ë„ ê²Œì´íŠ¸ì›¨ì´ ê²½ë¡œë¥¼ ì •ë¦¬í–ˆìŠµë‹ˆë‹¤. ë‹¤ë¥¸ ì–´ëŒ‘í„°ì™€ ê¸°ì¡´ DNS ì„¤ì •ì€ ë³€ê²½í•˜ì§€ ì•Šì•˜ìŠµë‹ˆë‹¤.".into())
+}
+
+#[tauri::command]
+async fn recover_orphaned_engine(
+    app: tauri::AppHandle,
+    state: State<'_, EngineState>,
+) -> Result<String, String> {
+    // Recover ê²€ì‚¬ ì¤‘ì—ëŠ” EngineState ìž ê¸ˆì„ ìœ ì§€í•˜ì—¬
+    // UPM ë‚´ë¶€ì˜ ë‹¤ë¥¸ ì—”ì§„ ìƒíƒœ ë³€ê²½ê³¼ ê²¹ì¹˜ì§€ ì•Šë„ë¡ í•©ë‹ˆë‹¤.
+    let guard = state
+        .0
+        .lock()
+        .map_err(|_| "ì—”ì§„ ìƒíƒœ ìž ê¸ˆ ì˜¤ë¥˜".to_string())?;
+
+    if guard.is_some() {
+        return Err("í˜„ìž¬ UPMì´ ê´€ë¦¬í•˜ëŠ” sing-boxê°€ ì‹¤í–‰ ì¤‘ìž…ë‹ˆë‹¤. ë¨¼ì € Disconnect í•˜ì„¸ìš”.".into());
+    }
+
+    let binary = engine_path(&app)?;
+    let escaped = binary.to_string_lossy().replace("'", "''");
+
+    // ì´ ë‹¨ê³„ì—ì„œëŠ” í”„ë¡œì„¸ìŠ¤ë¥¼ ê²€ìƒ‰í•˜ê³  ì •ë³´ë§Œ ë°˜í™˜í•©ë‹ˆë‹¤.
+    // Stop-Process ë° TUN ì •ë¦¬ ëª…ë ¹ì€ ì‹¤í–‰í•˜ì§€ ì•ŠìŠµë‹ˆë‹¤.
+    let script = r#"$ErrorActionPreference='Stop'
+$target = '__TARGET__'
+$all = @(Get-CimInstance Win32_Process)
+$matches = @($all | Where-Object {
+    $_.ExecutablePath -and
+    $_.ExecutablePath -ieq $target -and
+    $_.CommandLine -match 'sing-box\.exe.*run\s+-c\s+stdin'
+})
+
+if ($matches.Count -eq 0) {
+    Write-Output 'NO_MATCH'
+    exit 0
+}
+
+foreach ($item in $matches) {
+    $parentExists = @(
+        $all | Where-Object {
+            $_.ProcessId -eq $item.ParentProcessId
+        }
+    ).Count -gt 0
+
+    if ($parentExists) {
+        $parentState = 'PARENT_EXISTS'
+    } else {
+        $parentState = 'PARENT_MISSING'
+    }
+
+    Write-Output (
+        "PID={0};PARENT_PID={1};PARENT_STATE={2}" -f
+        $item.ProcessId,
+        $item.ParentProcessId,
+        $parentState
+    )
+}
+"#
+    .replace("__TARGET__", &escaped);
+
+    let output = Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            &script,
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|e| format!("sing-box í”„ë¡œì„¸ìŠ¤ í™•ì¸ ì‹¤íŒ¨: {e}"))?;
+
+    if !output.status.success() {
+        return Err(format!(
+            "sing-box í”„ë¡œì„¸ìŠ¤ í™•ì¸ ì‹¤íŒ¨: {}",
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+
+    let report = String::from_utf8_lossy(&output.stdout).trim().to_string();
+
+    if report == "NO_MATCH" || report.is_empty() {
+        return Ok(
+            "ê²€ì‚¬ ëŒ€ìƒ sing-box í”„ë¡œì„¸ìŠ¤ê°€ ì—†ìŠµë‹ˆë‹¤. í”„ë¡œì„¸ìŠ¤ì™€ ë„¤íŠ¸ì›Œí¬ ì„¤ì •ì€ ë³€ê²½í•˜ì§€ ì•Šì•˜ìŠµë‹ˆë‹¤."
+                .into(),
+        );
+    }
+
+    Ok(format!(
+        "sing-box í”„ë¡œì„¸ìŠ¤ ê²€ìƒ‰ ê²°ê³¼ìž…ë‹ˆë‹¤. ìžë™ ì¢…ë£Œì™€ TUN ì •ë¦¬ëŠ” ìˆ˜í–‰í•˜ì§€ ì•Šì•˜ìŠµë‹ˆë‹¤.\n{}",
+        report
+    ))
+}
+#[tauri::command]
+async fn engine_status(
+    app: tauri::AppHandle,
+    state: State<'_, EngineState>,
+) -> Result<EngineStatus, String> {
+    let mut guard = state
+        .0
+        .lock()
+        .map_err(|_| "ì—”ì§„ ìƒíƒœ ìž ê¸ˆ ì˜¤ë¥˜".to_string())?;
+
+    let mut exited_engine = false;
+    let running = if let Some(engine) = guard.as_mut() {
+        match engine.child.try_wait() {
+            Ok(Some(_)) => {
+                exited_engine = true;
+                false
+            }
+            Ok(None) => true,
+            Err(error) => return Err(format!("sing-box ìƒíƒœ í™•ì¸ ì‹¤íŒ¨: {error}")),
+        }
+    } else {
+        false
+    };
+
+    if exited_engine {
+        let engine = guard.take();
+        drop(engine); // Close the Job Object before checking/cleaning TUN.
+        cleanup_managed_tun(&app)?;
+    }
+    drop(guard);
+
+    Ok(EngineStatus {
+        running,
+        message: if running {
+            "sing-box í”„ë¡œì„¸ìŠ¤ê°€ ì‹¤í–‰ ì¤‘ìž…ë‹ˆë‹¤.".into()
+        } else {
+            "ì‹¤í–‰ ì¤‘ì¸ sing-box í”„ë¡œì„¸ìŠ¤ê°€ ì—†ìŠµë‹ˆë‹¤.".into()
+        },
+    })
+}
+
+pub fn run() {
+    let app = tauri::Builder::default()
+        .manage(EngineState(Mutex::new(None)))
+        .invoke_handler(tauri::generate_handler![
+            connect_proxy,
+            disconnect_proxy,
+            engine_status,
+            test_engine,
+            validate_proxy_config,
+            recover_orphaned_engine
+        ])
+        .build(tauri::generate_context!())
+        .expect("Universal Proxy Manager ì´ˆê¸°í™” ì‹¤íŒ¨");
+
+    app.run(|app_handle, event| {
+        if let tauri::RunEvent::Exit = event {
+            let state = app_handle.state::<EngineState>();
+
+            match state.0.lock() {
+                Ok(mut guard) => {
+                    if let Some(mut engine) = guard.take() {
+                        match engine.child.kill() {
+                            Ok(()) => match engine.child.wait() {
+                                Ok(status) => {
+                                    println!("App exit: sing-box process finished: {status}");
+                                }
+                                Err(error) => {
+                                    eprintln!("App exit: sing-box wait failed: {error}");
+                                }
+                            },
+                            Err(error) => {
+                                eprintln!(
+                                    "App exit: sing-box kill failed; relying on Job Object close: {error}"
+                                );
+                            }
+                        }
+
+                        // Closing the Job Object enforces KILL_ON_JOB_CLOSE.
+                        drop(engine);
+
+                        // This function independently checks whether the UPM
+                        // sing-box process is still running before TUN cleanup.
+                        if let Err(error) = cleanup_managed_tun(app_handle) {
+                            eprintln!("App exit: TUN cleanup deferred: {error}");
+                        } else {
+                            println!("App exit: managed TUN cleanup completed.");
+                        }
+                    } else {
+                        eprintln!(
+                            "App exit: no managed engine found; TUN cleanup skipped."
+                        );
+                    }
+                }
+                Err(error) => {
+                    eprintln!("App exit: EngineState mutex lock failed: {error}");
+                }
+            };
+        }
+    });
+}
